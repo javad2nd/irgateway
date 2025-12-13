@@ -12,6 +12,7 @@ class PaymentStatus(Enum):
     FAILED = "FAILED"
     REVERSED = "REVERSED"
     IN_BANK = "IN_BANK"
+    PAID = "PAID"
 
 
 class Currency(Enum):
