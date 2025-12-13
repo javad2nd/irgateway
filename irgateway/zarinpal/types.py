@@ -47,15 +47,18 @@ class PaymentRequest(DictMixin):
         authority (str): Unique payment authority token. Append to StartPay URL for user redirection (e.g., https://www.zarinpal.com/pg/StartPay/{authority}).
         code (int): Response status code. 100 indicates success; other values (e.g., -12 for invalid amount) indicate errors.
         payment_url (str): Pre-constructed full redirect URL to ZarinPal's StartPay gateway.
-        fee_type (Optional[str]): Type of transaction fee applied, such as 'Percent' or 'Rial'.
+        fee_type (Optional[str]): Who should pay the transaction fee.
         fee (Optional[int]): Calculated fee amount in Iranian Rials (IRR/IRT), if applicable.
+
+    Properties:
+        is_success (bool): True if transaction created (code == 100).
 
     Example Response (Success):
         {
             "data": {
                 "code": 100,
                 "authority": "A00000000000000000000000000123456789",
-                "fee_type": "Percent",
+                "fee_type": "Merchant",
                 "fee": 200
             }
         }
@@ -67,6 +70,10 @@ class PaymentRequest(DictMixin):
     payment_url: str
     fee_type: Optional[str] = None
     fee: Optional[int] = None
+
+    @property
+    def is_success(self) -> bool:
+        return self.code == 100
 
 
 @dataclass
@@ -82,7 +89,7 @@ class PaymentVerification(DictMixin):
         ref_id (int): Unique ZarinPal reference ID for the transaction (tracking number).
         card_pan (Optional[str]): Masked primary account number of the user's card (e.g., "6037-****-****-1234").
         card_hash (Optional[str]): Hashed card identifier for tokenization in future payments (no CVV required).
-        fee_type (Optional[str]): Type of fee deducted from the transaction ('Percent' or 'Rial').
+        fee_type (Optional[str]): Who should pay the transaction fee.
         fee (Optional[int]): Actual fee amount in Iranian Rials deducted by ZarinPal.
         wages (Optional[List[Wage]]): List of wage splits if commission sharing was configured in the request.
 
@@ -96,7 +103,7 @@ class PaymentVerification(DictMixin):
                 "ref_id": 123456789,
                 "card_pan": "6037-****-****-1234",
                 "card_hash": "abc123...",
-                "fee_type": "Percent",
+                "fee_type": "Merchant",
                 "fee": 200,
                 "wages": [{"iban": "IR...", "amount": 500, "description": "Commission"}]
             }
@@ -162,6 +169,9 @@ class UnverifiedTransactions(DictMixin):
         code (int): Response status code. 100 for success.
         authorities (List[UnverifiedTransaction]): Array of unverified transaction details.
 
+    Properties:
+        is_success (bool): True if code == 100.
+
     Example Response (Success):
         {
             "data": {
@@ -181,35 +191,14 @@ class UnverifiedTransactions(DictMixin):
     code: int
     authorities: List[UnverifiedTransaction]
 
+    def __iter__(self):
+        return iter(self.authorities)
 
-@dataclass
-class RefundResult(DictMixin):
-    """
-    Response from ZarinPal's refund endpoint (pg/v4/payment/refund.json).
+    def __len__(self):
+        return len(self.authorities)
 
-    Models the result of processing a partial or full refund for a verified transaction.
-    Refunds are processed asynchronously; check status via transaction inquiry if needed.
-
-    Attributes:
-        code (int): Refund status code. 100 indicates successful refund initiation.
-        message (str): Descriptive message about the refund result (e.g., "Refund processed").
-
-    Properties:
-        is_success (bool): True if refund was initiated successfully (code == 100).
-
-    Example Response (Success):
-        {
-            "data": {
-                "code": 100,
-                "message": "Refund initiated successfully"
-            }
-        }
-
-    Note: Refunds deduct from the merchant's settlement and credit the user's card.
-    Reference: ZarinPal API Documentation - Refunds (inferred from SDKs like Node.js SDK).
-    """
-    code: int
-    message: str
+    def __getitem__(self, index):
+        return self.authorities[index]
 
     @property
     def is_success(self) -> bool:
@@ -362,6 +351,9 @@ class PaymentCartData(DictMixin):
     added_costs: Optional[PaymentCartDataAddedCosts] = None
     deductions: Optional[PaymentCartDataDeductions] = None
 
+    def __iter__(self):
+        return iter(self.items)
+
 
 @dataclass
 class Wage(DictMixin):
@@ -402,7 +394,7 @@ class FeeCalculation(DictMixin):
     Attributes:
         amount (int): Original transaction amount in Iranian Rials.
         fee (int): Computed gateway fee amount.
-        fee_type (str): Fee calculation type ('Percent' or 'Rial').
+        fee_type (str): Who should pay the transaction fee.
         suggested_amount (int): Adjusted amount if merchant covers the fee (original + fee).
 
     Example Response:
@@ -410,7 +402,7 @@ class FeeCalculation(DictMixin):
             "data": {
                 "amount": 100000,
                 "fee": 2000,
-                "fee_type": "Percent",
+                "fee_type": "Merchant",
                 "suggested_amount": 102000
             }
         }
