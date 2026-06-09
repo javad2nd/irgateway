@@ -1,7 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, asdict, is_dataclass
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Literal
 from json import dumps
 
 
@@ -435,5 +435,7 @@ class ZarinpalConfig(DictMixin):
     Note: For full setup, include merchant_id and sandbox flag in client instantiation.
     Reference: ZarinPal SDK Documentation - Configuration (e.g., Node.js SDK).
     """
+
     startpay_endpoint: Optional[str] = None
     timeout: int = 30
+    fee_type: Literal['MERCHANT', 'BUYER'] = "BUYER"

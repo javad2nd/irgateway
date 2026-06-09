@@ -13,8 +13,3 @@ class PaymentStatus(Enum):
     REVERSED = "REVERSED"
     IN_BANK = "IN_BANK"
     PAID = "PAID"
-
-
-class Currency(Enum):
-    TOMAN = "IRT"
-    RIAL = "IRR"

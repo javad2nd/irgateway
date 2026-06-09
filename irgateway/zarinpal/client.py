@@ -8,7 +8,7 @@ from irgateway.zarinpal.types import (
     UnverifiedTransactions, UnverifiedTransaction,
     PaymentMetadata, ZarinpalConfig, PaymentCartData, Wage, FeeCalculation
 )
-from irgateway.zarinpal.enums import Environment, Currency, PaymentStatus
+from irgateway.zarinpal.enums import Environment, PaymentStatus
 
 try:
     import requests
@@ -95,6 +95,16 @@ class BaseClient:
             authorities=authorities
         )
 
+    @staticmethod
+    def _add_fee(amount: int) -> int:
+        # https://www.zarinpal.com/pricing
+        fee = amount * 0.005
+        fee = min(fee, 16000)
+        fee += 500
+
+        fee *= 1.12
+
+        return int(amount + fee)
 
 class ZarinpalClient(BaseClient):
     """Synchronous client for Zarinpal Payment Gateway."""
@@ -142,7 +152,6 @@ class ZarinpalClient(BaseClient):
             amount: int,
             callback_url: str,
             description: str,
-            currency: Currency = Currency.RIAL,
             metadata: Optional[PaymentMetadata] = None,
             cart_data: Optional[PaymentCartData] = None,
             wages: Optional[List[Wage]] = None,
@@ -154,7 +163,6 @@ class ZarinpalClient(BaseClient):
             amount: Amount in Rial/Toman (min 1000 IRT or 10000 IRR)
             callback_url: URL user returns to after payment
             description: Payment description shown to user
-            currency: Currency.RIAL (Toman) or Currency.TOMAN (Rial)
             metadata: Mobile/email or custom metadata
             cart_data: Structured cart information
             wages: List of IBANs and amounts for shared settlement
@@ -164,10 +172,9 @@ class ZarinpalClient(BaseClient):
         """
         payload = {
             "merchant_id": self.merchant_id,
-            "amount": amount,
+            "amount": (self._add_fee(amount) if self.config.fee_type == 'BUYER' else amount) * 10,
             "callback_url": callback_url,
             "description": description,
-            "currency": currency.value,
         }
 
         if metadata:
@@ -269,12 +276,11 @@ class ZarinpalClient(BaseClient):
 
         return PaymentStatus(data.get("status"))
 
-    def calculate_fee(self, amount: int, currency: Currency = Currency.RIAL) -> FeeCalculation:
+    def calculate_fee(self, amount: int) -> FeeCalculation:
         """Calculate gateway fee for a specific amount and authority."""
         payload = {
             "merchant_id": self.merchant_id,
             "amount": amount,
-            "currency": currency.value,
         }
 
         response = self._session.post(
@@ -347,7 +353,6 @@ class AsyncZarinpalClient(BaseClient):
             amount: int,
             callback_url: str,
             description: str,
-            currency: Currency = Currency.RIAL,
             metadata: Optional[PaymentMetadata] = None,
             cart_data: Optional[PaymentCartData] = None,
             wages: Optional[List[Wage]] = None,
@@ -359,10 +364,9 @@ class AsyncZarinpalClient(BaseClient):
 
         payload = {
             "merchant_id": self.merchant_id,
-            "amount": amount,
+            "amount": (self._add_fee(amount) if self.config.fee_type == 'BUYER' else amount) * 10,
             "callback_url": callback_url,
             "description": description,
-            "currency": currency.value,
         }
 
         if metadata:
@@ -514,7 +518,6 @@ class AsyncZarinpalClient(BaseClient):
     async def calculate_fee(
             self,
             amount: int,
-            currency: Currency = Currency.RIAL
     ) -> FeeCalculation:
         """
         Calculate Zarinpal gateway fee for a given amount and authority.
@@ -525,7 +528,6 @@ class AsyncZarinpalClient(BaseClient):
 
         Args:
             amount: Amount to calculate fee for
-            currency: Currency.RIAL (Toman) or Currency.TOMAN (Rial)
 
         Returns:
             FeeCalculation object with fee, suggested_amount, etc.
@@ -535,7 +537,6 @@ class AsyncZarinpalClient(BaseClient):
         payload = {
             "merchant_id": self.merchant_id,
             "amount": amount,
-            "currency": currency.value,
         }
 
         async with self._session.post(
