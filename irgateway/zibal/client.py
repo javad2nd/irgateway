@@ -1,4 +1,3 @@
-import socket
 from typing import Optional, List, Tuple
 from urllib.parse import urljoin
 
@@ -10,7 +9,6 @@ from .types import (
 
 try:
     import requests
-    from requests.adapters import HTTPAdapter
 
     REQUESTS_AVAILABLE = True
 except ImportError:
@@ -91,15 +89,6 @@ class ZibalClient(ZibalBaseClient):
 
         super().__init__(merchant, config)
         self._session = requests.Session()
-
-        class IPv4HTTPAdapter(HTTPAdapter):
-            def init_poolmanager(self, *args, **kwargs):
-                kwargs['socket_family'] = socket.AF_INET
-                return super().init_poolmanager(*args, **kwargs)
-
-        self._session.mount('http://', IPv4HTTPAdapter())
-        self._session.mount('https://', IPv4HTTPAdapter())
-
         self._session.headers.update({
             "Content-Type": "application/json",
             "Accept": "application/json"
@@ -200,10 +189,8 @@ class AsyncZibalClient(ZibalBaseClient):
 
     async def _ensure_session(self):
         if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(family=socket.AF_INET)
             timeout = aiohttp.ClientTimeout(total=self.config.timeout)
             self._session = aiohttp.ClientSession(
-                connector=connector,
                 timeout=timeout,
                 headers={"Content-Type": "application/json", "Accept": "application/json"}
             )
