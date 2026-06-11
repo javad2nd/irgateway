@@ -1,3 +1,4 @@
+import socket
 from typing import Optional, List, Dict, Tuple
 from datetime import datetime
 from urllib.parse import urljoin
@@ -12,6 +13,7 @@ from irgateway.zarinpal.enums import Environment, PaymentStatus
 
 try:
     import requests
+    from requests.adapters import HTTPAdapter
 
     REQUESTS_AVAILABLE = True
 except ImportError:
@@ -106,6 +108,7 @@ class BaseClient:
 
         return int(amount + fee)
 
+
 class ZarinpalClient(BaseClient):
     """Synchronous client for Zarinpal Payment Gateway."""
     __type__ = 'SYNC'
@@ -132,6 +135,15 @@ class ZarinpalClient(BaseClient):
 
         super().__init__(merchant_id, environment, config)
         self._session = requests.Session()
+
+        class IPv4HTTPAdapter(HTTPAdapter):
+            def init_poolmanager(self, *args, **kwargs):
+                kwargs['socket_family'] = socket.AF_INET
+                return super().init_poolmanager(*args, **kwargs)
+
+        self._session.mount('http://', IPv4HTTPAdapter())
+        self._session.mount('https://', IPv4HTTPAdapter())
+
         self._session.headers.update({
             "Content-Type": "application/json",
             "Accept": "application/json"
@@ -330,8 +342,10 @@ class AsyncZarinpalClient(BaseClient):
 
     async def _ensure_session(self):
         if self._session is None or self._session.closed:
+            connector = aiohttp.TCPConnector(family=socket.AF_INET)
             timeout = aiohttp.ClientTimeout(total=self.config.timeout)
             self._session = aiohttp.ClientSession(
+                connector=connector,
                 timeout=timeout,
                 headers={"Content-Type": "application/json", "Accept": "application/json"}
             )
