@@ -1,38 +1,9 @@
 from __future__ import annotations
-from dataclasses import dataclass, asdict, is_dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, List, Literal
-from json import dumps
+from irgateway._models import DictMixin
 
-
-@dataclass(kw_only=True)
-class DictMixin:
-    def to_dict(self) -> dict:
-        if not is_dataclass(self):
-            raise TypeError("to_dict only works with dataclasses")
-
-        def convert(value):
-            if is_dataclass(value):
-                return value.to_dict()
-            if isinstance(value, datetime):
-                return value.isoformat()
-            if isinstance(value, list):
-                return [convert(v) for v in value]
-            if isinstance(value, dict):
-                return {k: convert(v) for k, v in value.items()}
-            return value
-
-        return {k: convert(v) for k, v in asdict(self).items()}
-
-    @classmethod
-    def from_dict(cls, data: dict):
-        return cls(**data)
-
-    def to_json(self, indent: int = None, ensure_ascii: bool = False) -> str:
-        return dumps(self.to_dict(), indent=indent, ensure_ascii=ensure_ascii, default=str)
-
-    def __str__(self):
-        return self.to_json(indent=4)
 
 
 @dataclass
@@ -70,6 +41,10 @@ class PaymentRequest(DictMixin):
     payment_url: str
     fee_type: Optional[str] = None
     fee: Optional[int] = None
+    amount: Optional[int] = None  # Original amount in configured currency
+    payable_amount: Optional[int] = None  # Persist this and pass it to verify()
+    amount_rials: Optional[int] = None
+    buyer_fee: Optional[int] = None  # Local additional charge in configured caller currency  # Exact payment gateway amount (IRR)
 
     @property
     def is_success(self) -> bool:
@@ -112,12 +87,16 @@ class PaymentVerification(DictMixin):
     Reference: ZarinPal API Documentation - Payment Verification[](https://www.zarinpal.com/docs/sdk/nodejs/method/verify).
     """
     code: int
-    ref_id: int
+    ref_id: Optional[int] = None
     card_pan: Optional[str] = None
     card_hash: Optional[str] = None
     fee_type: Optional[str] = None
     fee: Optional[int] = None
     wages: Optional[List["Wage"]] = None
+
+    @property
+    def already_verified(self) -> bool:
+        return self.code == 101
 
     @property
     def is_success(self) -> bool:
@@ -271,8 +250,14 @@ class PaymentCartDataItem(DictMixin):
     item_amount_sum: Optional[int] = None
 
     def __post_init__(self):
+        from irgateway._core import money
+        money(self.item_amount, name='item_amount')
+        money(self.item_count, name='item_count')
+        calculated = self.item_amount * self.item_count
         if self.item_amount_sum is None:
-            self.item_amount_sum = self.item_amount * self.item_count
+            self.item_amount_sum = calculated
+        elif self.item_amount_sum != calculated:
+            raise ValueError('item_amount_sum must equal item_amount * item_count')
 
 
 @dataclass
@@ -438,4 +423,13 @@ class ZarinpalConfig(DictMixin):
 
     startpay_endpoint: Optional[str] = None
     timeout: int = 30
-    fee_type: Literal['MERCHANT', 'BUYER'] = "BUYER"
+    fee_type: Literal['MERCHANT', 'BUYER'] = 'BUYER'
+    currency: Literal['IRT', 'IRR'] = 'IRT'  # Unit for caller amounts, not API response
+
+    def __post_init__(self):
+        from irgateway._core import money
+        money(self.timeout, name='timeout')
+        if self.fee_type not in ('MERCHANT', 'BUYER'):
+            raise ValueError('fee_type must be MERCHANT or BUYER')
+        if self.currency not in ('IRT', 'IRR'):
+            raise ValueError('currency must be IRT or IRR')

@@ -1,3 +1,7 @@
-"""Python SDK for Zarinpal Payment Gateway with sync and async support."""
+"""Iranian payment gateway SDK: Zarinpal and Zibal, sync and async."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.2"
+
+from ._core import (
+    GatewayTransportError, GatewayHTTPError, GatewayProtocolError, PaymentAmountMismatch,
+)

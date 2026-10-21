@@ -1,38 +1,9 @@
 from __future__ import annotations
-from dataclasses import dataclass, asdict, is_dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, List, Literal
-from json import dumps
+from irgateway._models import DictMixin
 
-
-@dataclass(kw_only=True)
-class DictMixin:
-    def to_dict(self) -> dict:
-        if not is_dataclass(self):
-            raise TypeError("to_dict only works with dataclasses")
-
-        def convert(value):
-            if is_dataclass(value):
-                return value.to_dict()
-            if isinstance(value, datetime):
-                return value.isoformat()
-            if isinstance(value, list):
-                return [convert(v) for v in value]
-            if isinstance(value, dict):
-                return {k: convert(v) for k, v in value.items()}
-            return value
-
-        return {k: convert(v) for k, v in asdict(self).items()}
-
-    @classmethod
-    def from_dict(cls, data: dict):
-        return cls(**data)
-
-    def to_json(self, indent: int = None, ensure_ascii: bool = False) -> str:
-        return dumps(self.to_dict(), indent=indent, ensure_ascii=ensure_ascii, default=str)
-
-    def __str__(self):
-        return self.to_json(indent=4)
 
 
 @dataclass
@@ -41,6 +12,10 @@ class PaymentRequest(DictMixin):
     track_id: int
     message: str
     payment_url: str
+    amount: Optional[int] = None
+    payable_amount: Optional[int] = None
+    amount_rials: Optional[int] = None
+    buyer_fee: Optional[int] = None  # Local additional charge in configured caller currency
 
     @property
     def is_success(self) -> bool:
@@ -62,10 +37,41 @@ class PaymentVerification(DictMixin):
     amount: Optional[int] = None
     order_id: Optional[str] = None
     multiplexing: Optional[List[MultiplexingInfo]] = None
+    status: Optional[int] = None
+    paid_at: Optional[str] = None
+
+    @property
+    def already_verified(self) -> bool:
+        return self.code == 201
 
     @property
     def is_success(self) -> bool:
         return self.code == 100
+
+
+@dataclass(frozen=True)
+class ZibalFeePolicy(DictMixin):
+    """Published standard IPG tariff, denominated in IRT (toman).
+
+    Rate is in basis points (100 = 1%); VAT is applied to the commission,
+    not to the customer's purchase. These are public LIST prices, not a
+    merchant-specific API quote. Override for negotiated or changed pricing.
+    """
+    rate_bps: int = 100
+    minimum_irt: int = 2_000
+    maximum_irt: int = 20_000
+    vat_bps: int = 1_000
+
+    def __post_init__(self):
+        from irgateway._core import money
+        money(self.rate_bps, name='rate_bps', zero=True)
+        money(self.minimum_irt, name='minimum_irt', zero=True)
+        money(self.maximum_irt, name='maximum_irt', zero=True)
+        money(self.vat_bps, name='vat_bps', zero=True)
+        if self.maximum_irt < self.minimum_irt:
+            raise ValueError('maximum_irt must be >= minimum_irt')
+        if self.rate_bps * (10_000 + self.vat_bps) >= 100_000_000:
+            raise ValueError('rate_bps and vat_bps result in a non-converging gross-up')
 
 
 @dataclass
@@ -83,10 +89,25 @@ class ZibalConfig(DictMixin):
         fee_type (str): who should pay the gateway fee?
             'MERCHANT' or 'BUYER'
 
-    Note: For full setup, include merchant_id and sandbox flag in client instantiation.
-    Reference: ZarinPal SDK Documentation - Configuration (e.g., Node.js SDK).
+    Sandbox testing: use merchant='zibal' when creating the client.
+    All monetary inputs use currency (default IRT); API payloads always use IRR.
+    fee_type='BUYER' requires buyer_fee=int or buyer_fee='auto' when requesting.
+    fee_policy controls the tariff used for an *estimate* in auto mode.
     """
     api_base_url: str = 'https://gateway.zibal.ir/v1/'
     startpay_endpoint: str = 'https://gateway.zibal.ir/start/{track_id}'
     timeout: int = 30
     fee_type: Literal['MERCHANT', 'BUYER'] = 'BUYER'
+    currency: Literal['IRT', 'IRR'] = 'IRT'
+    fee_policy: ZibalFeePolicy = field(default_factory=ZibalFeePolicy)
+
+    def __post_init__(self):
+        from irgateway._core import money, url
+        money(self.timeout, name='timeout')
+        if self.fee_type not in ('MERCHANT', 'BUYER'):
+            raise ValueError('fee_type must be MERCHANT or BUYER')
+        if self.currency not in ('IRT', 'IRR'):
+            raise ValueError('currency must be IRT or IRR')
+        if not isinstance(self.fee_policy, ZibalFeePolicy):
+            raise ValueError('fee_policy must be a ZibalFeePolicy instance')
+        url(self.api_base_url, name='api_base_url')
