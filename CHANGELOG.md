@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.3.3 — 2026-12-21 (drop-in hardening release)
+
+Contract: upgrading from **0.2.11** (or 0.3.2) requires changing the pin and
+nothing else. Existing `request`/`verify`/`reverse` calls, payloads, legacy
+fee amounts in IRT, exception codes and `to_dict()` key sets are unchanged;
+compatibility tests replay the consumer bots' actual call shapes. Everything
+new is additive or opt-in, except the definite-bug fixes marked below.
+
+### Bug fixes (behaviour changes, IRT legacy path untouched)
+
+- Legacy default buyer fee is now currency-consistent: the v0.2.11 formula
+  was defined on toman, so IRR-configured clients previously charged a
+  different (lower) fee for the same order. IRT amounts are byte-identical.
+- `reverse()` no longer masks an HTTP failure as `False`: a non-2xx status
+  raises `GatewayHTTPError` even when the body is a gateway error payload.
+  Recognizable business rejections on HTTP 200 still return `False`.
+- Zibal `verify(track_id)` is no longer fail-open for payments created by
+  the same client instance: the charged amount is remembered (bounded,
+  in-memory) and validated even when `expected_amount` is omitted.
+  `expected_amount` may now also be the original plan price for such
+  payments; it is still checked against the real charged total.
+- Malformed gateway responses raise `GatewayProtocolError` instead of
+  leaking `TypeError`/None-typed fields (unverified list, verify wages,
+  empty fee quote, successful verify without `ref_id`/`refNumber`).
+- Async clients survive event-loop changes instead of raising a raw
+  `RuntimeError` from a session bound to a closed loop.
+- Payment POSTs no longer follow redirects; a 3xx surfaces as an HTTP error.
+- Cart payloads no longer send explicit `null` values.
+
+### Additive / opt-in
+
+- Zarinpal `request(..., expire_in=seconds)`; Zibal
+  `request(..., allowed_cards=[...], check_mobile_with_card=True)`.
+- Zibal `inquiry_typed()` returning `ZibalInquiry` with a
+  `ZibalPaymentStatus` enum; `inquiry()` still returns the raw dict.
+  Verification now populates the `multiplexing` field.
+- Client constructor keyword options `session=` (injected session stays the
+  caller's to close) and `proxy=`; config options `trust_env` (default
+  `None` = each transport's historical default) and `read_retries`
+  (default 0; retries read-only calls only, never mutations).
+- Input validation for IBAN format, Iranian mobile numbers and metadata
+  email; `is_valid_iban()` helper with full mod-97 checksum.
+- Top-level imports (`from irgateway import ZibalClient, ...`), `__all__`
+  exports, `py.typed`, float timeouts, mapped exceptions now carry
+  `gateway_message` (and Zarinpal `details`), sensitive fields are redacted
+  from `repr()`, and `from_dict()` coerces integer strings.
+- Zibal `startpay_endpoint` templates must contain exactly one
+  `{track_id}` placeholder.
+
 ## 0.3.2 — 2026-10-22 (backward-compatibility release)
 
 - Restore `fee_type='BUYER'` as the **default** for both gateway configurations (matching v0.2.11).

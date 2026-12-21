@@ -2,7 +2,8 @@
 
 Python SDK for **Zarinpal (v4)** and **Zibal**. Synchronous (`requests`) and asynchronous (`aiohttp`) clients are supported.
 
-> **Version 0.3.2 restores legacy defaults and call shapes.** Payment applications with outstanding old transactions still need the [migration guide](#migration-from-0211) because old paid amounts cannot safely be guessed.
+> **Version 0.3.3 is a drop-in upgrade from 0.2.11/0.3.2: change the pin, keep your bot code.**
+> Version 0.3.2 restored legacy defaults and call shapes. Payment applications with outstanding old transactions still need the [migration guide](#migration-from-0211) because old paid amounts cannot safely be guessed.
 
 ## Installation
 
@@ -203,6 +204,16 @@ async def create_zibal_payment():
 ```
 
 Both Sync and Async clients accept `buyer_fee='auto'` in `request()` when configured with `fee_type='BUYER'`. The omitted `buyer_fee` case in the default `BUYER` mode uses the 0.2.11 formula for compatibility and does NOT call the new quote API. For async clients, use `await client.calculate_buyer_fee(amount)` to preview the extra charge; Zarinpal performs an API call, Zibal estimates locally. Sync and async clients have the same request, verify and inquiry semantics. Async clients support `async with` and `await close()`; sync clients support `with` and `close()`. Do not share a `requests.Session` between threads.
+
+## Optional extras (0.3.3, all opt-in)
+
+Existing calls need none of these; defaults preserve legacy behaviour.
+
+- Zarinpal payment-link expiry: `client.request(..., expire_in=3600)`.
+- Zibal card restrictions: `client.request(..., allowed_cards=['6037...'], check_mobile_with_card=True)` (with `mobile=`).
+- Typed Zibal inquiry: `client.inquiry_typed(track_id)` returns `ZibalInquiry` with a `ZibalPaymentStatus` enum; `inquiry()` still returns the raw dict.
+- Networking: clients accept keyword-only `session=` (your session, your responsibility to close) and `proxy='http://host:port'` (or `socks5://...`). Config `trust_env` defaults to each transport's historical behaviour; set it explicitly to unify proxy-environment handling. Config `read_retries=N` retries read-only calls (inquiry/unverified/fee quote) on transport errors and HTTP 5xx; mutating calls are never retried automatically.
+- `from irgateway import is_valid_iban` performs full IBAN checksum validation.
 
 ## Transaction safety / error handling
 

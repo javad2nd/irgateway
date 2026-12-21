@@ -4,17 +4,15 @@ No actual HTTP is permitted. Keep these tests to detect accidental API breaks.
 """
 import asyncio
 import inspect
-import json
 
 import pytest
 
 from irgateway.zarinpal import ZarinpalClient, AsyncZarinpalClient, ZarinpalConfig
-from irgateway.zarinpal.types import PaymentRequest as ZarinpalPaymentRequest, FeeCalculation
+from irgateway.zarinpal.types import FeeCalculation
 from irgateway.zibal import ZibalClient, AsyncZibalClient, ZibalConfig
-from irgateway.zibal.types import PaymentRequest as ZibalPaymentRequest
 from irgateway._core import PaymentAmountMismatch
 
-from test_gateway import Response, Session, FakeAsyncResponse, FakeAsyncSession, z_response, b_response, attach
+from test_gateway import Response, FakeAsyncResponse, FakeAsyncSession, z_response, b_response, attach
 
 
 def test_defaults_match_legacy_v0211():

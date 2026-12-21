@@ -1,6 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
-from datetime import datetime
+from enum import Enum
 from typing import Optional, List, Literal
 from irgateway._models import DictMixin
 
@@ -33,7 +33,7 @@ class PaymentVerification(DictMixin):
     code: int
     message: str
     ref_number: Optional[int] = None
-    card_number: Optional[str] = None
+    card_number: Optional[str] = field(default=None, repr=False)
     amount: Optional[int] = None
     order_id: Optional[str] = None
     multiplexing: Optional[List[MultiplexingInfo]] = None
@@ -96,18 +96,70 @@ class ZibalConfig(DictMixin):
     """
     api_base_url: str = 'https://gateway.zibal.ir/v1/'
     startpay_endpoint: str = 'https://gateway.zibal.ir/start/{track_id}'
-    timeout: int = 30
+    timeout: int | float = 30
     fee_type: Literal['MERCHANT', 'BUYER'] = 'BUYER'
     currency: Literal['IRT', 'IRR'] = 'IRT'
     fee_policy: ZibalFeePolicy = field(default_factory=ZibalFeePolicy)
+    # None keeps each transport's historical default (requests honours proxy
+    # environment variables, aiohttp does not); set explicitly to unify.
+    trust_env: Optional[bool] = None
+    # Opt-in retries for read-only calls only (inquiry). Mutating calls are
+    # never retried automatically. Default 0 = legacy behaviour.
+    read_retries: int = 0
 
     def __post_init__(self):
-        from irgateway._core import money, url
-        money(self.timeout, name='timeout')
+        import re
+        from irgateway._core import money, timeout_value, url
+        timeout_value(self.timeout, name='timeout')
         if self.fee_type not in ('MERCHANT', 'BUYER'):
             raise ValueError('fee_type must be MERCHANT or BUYER')
         if self.currency not in ('IRT', 'IRR'):
             raise ValueError('currency must be IRT or IRR')
         if not isinstance(self.fee_policy, ZibalFeePolicy):
             raise ValueError('fee_policy must be a ZibalFeePolicy instance')
+        if self.trust_env is not None and not isinstance(self.trust_env, bool):
+            raise ValueError('trust_env must be True, False or None')
+        money(self.read_retries, name='read_retries', zero=True)
         url(self.api_base_url, name='api_base_url')
+        if self.startpay_endpoint:
+            # A template without {track_id} would send every payer to the
+            # same URL; unknown placeholders would leak through literally.
+            placeholders = re.findall(r'\{[^}]*\}', self.startpay_endpoint)
+            if placeholders != ['{track_id}']:
+                raise ValueError(
+                    'startpay_endpoint must contain exactly one {track_id} placeholder')
+            url(self.startpay_endpoint.replace('{track_id}', '1'),
+                name='startpay_endpoint')
+
+
+class ZibalPaymentStatus(Enum):
+    """Zibal transaction status codes (inquiry/verify ``status`` field)."""
+    WAITING = -1
+    INTERNAL_ERROR = -2
+    PAID_VERIFIED = 1
+    PAID_UNVERIFIED = 2
+    CANCELLED = 3
+    INVALID_CARD = 4
+    INSUFFICIENT_FUNDS = 5
+    INCORRECT_PIN = 6
+    TOO_MANY_REQUESTS = 7
+    DAILY_COUNT_LIMIT = 8
+    DAILY_AMOUNT_LIMIT = 9
+    INVALID_CARD_ISSUER = 10
+    SWITCH_ERROR = 11
+    CARD_INACCESSIBLE = 12
+
+
+@dataclass
+class ZibalInquiry(DictMixin):
+    """Typed result of ``inquiry_typed()``; ``inquiry()`` keeps returning
+    the raw gateway dictionary exactly as before."""
+    code: int
+    status: Optional[ZibalPaymentStatus] = None
+    status_code: Optional[int] = None
+    amount: Optional[int] = None  # raw rials, as returned by the API
+    order_id: Optional[str] = None
+    ref_number: Optional[int] = None
+    card_number: Optional[str] = field(default=None, repr=False)
+    paid_at: Optional[str] = None
+    message: str = ''

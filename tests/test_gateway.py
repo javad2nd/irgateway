@@ -6,9 +6,9 @@ import requests
 
 from irgateway import GatewayTransportError, GatewayHTTPError, GatewayProtocolError, PaymentAmountMismatch
 from irgateway.zarinpal import ZarinpalClient, AsyncZarinpalClient, ZarinpalConfig
-from irgateway.zarinpal.enums import Environment, PaymentStatus
+from irgateway.zarinpal.enums import PaymentStatus
 from irgateway.zarinpal.errors import AlreadyVerifiedException, ZarinpalException
-from irgateway.zarinpal.types import Wage, PaymentCartData, PaymentCartDataItem, PaymentMetadata, UnverifiedTransactions
+from irgateway.zarinpal.types import Wage, PaymentCartData, PaymentCartDataItem, UnverifiedTransactions
 from irgateway.zibal import ZibalClient, AsyncZibalClient, ZibalConfig
 from irgateway.zibal.types import MultiplexingInfo
 from irgateway.zibal.errors import AlreadyVerifiedException as ZibalAlreadyVerified
@@ -29,7 +29,7 @@ class Session:
         self.responses = list(responses)
         self.sent = []
 
-    def post(self, url, json, timeout):
+    def post(self, url, json, timeout, **kwargs):
         self.sent.append((url, json, timeout))
         reply = self.responses.pop(0)
         if isinstance(reply, requests.RequestException):
@@ -54,7 +54,8 @@ def attach(client, *responses):
 
 
 def test_zarinpal_request_verify_rial_contract():
-    client = attach(ZarinpalClient('merchant', config=ZarinpalConfig(fee_type='MERCHANT')), z_response(authority='AUTH'), z_response(ref_id=99))
+    client = attach(ZarinpalClient('merchant', config=ZarinpalConfig(fee_type='MERCHANT')),
+                    z_response(authority='AUTH'), z_response(ref_id=99))
     request = client.request(100_000, 'https://example.com/cb', 'description')
     result = client.verify(request.authority, request.payable_amount)
     assert request.payable_amount == 100_000
@@ -86,7 +87,8 @@ def test_fee_no_hidden_surcharge_and_explicit_buyer_fee():
 def test_zarinpal_wages_and_cart_conversion():
     c = attach(ZarinpalClient('id'), z_response(authority='a'))
     cart = PaymentCartData(items=[PaymentCartDataItem('test', 2500, 2)])
-    c.request(10000, 'https://example.com', 'x', wages=[Wage('IRxxx', 3000, 'partner')], cart_data=cart)
+    c.request(10000, 'https://example.com', 'x',
+              wages=[Wage('IR123456789012345678901234', 3000, 'partner')], cart_data=cart)
     payload = c._session.sent[0][1]
     assert payload['wages'][0]['amount'] == 30_000
     assert payload['cart_data']['items'][0]['item_amount'] == 25_000
@@ -97,7 +99,8 @@ def test_zarinpal_wages_and_cart_conversion():
 def test_zibal_split_and_verify_expected_amount():
     c = attach(ZibalClient('zibal', config=ZibalConfig(fee_type='MERCHANT')), b_response(trackId=123),
                b_response(refNumber=9, amount=101_000, status=1))
-    p = c.request(10_100, 'https://example.com/cb', multiplexing_infos=[MultiplexingInfo('IRxxx', 4000)])
+    p = c.request(10_100, 'https://example.com/cb',
+                  multiplexing_infos=[MultiplexingInfo('IR123456789012345678901234', 4000)])
     v = c.verify(p.track_id, expected_amount=p.payable_amount)
     assert c._session.sent[0][1]['multiplexingInfos'][0]['amount'] == 40_000
     assert p.amount_rials == v.amount == 101_000 and v.is_success
@@ -224,7 +227,7 @@ class FakeAsyncSession:
         self.responses = list(responses)
         self.sent = []
 
-    def post(self, url, json):
+    def post(self, url, json, **kwargs):
         self.sent.append((url, json))
         return self.responses.pop(0)
 
