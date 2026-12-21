@@ -1,13 +1,16 @@
 """Zarinpal v4 clients. Monetary inputs use config.currency (default IRT)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 import re
+import time
 from typing import Optional, List, Literal
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from irgateway._core import (
-    GatewayProtocolError, code_int, decode_json, money, required_string, rial,
+    GatewayProtocolError, code_int, decode_json, email, iban, is_retryable_read_error,
+    mobile, money, optional_int, optional_string, required_string, rial,
     sync_post, async_post, url, legacy_buyer_fee, PaymentAmountMismatch,
 )
 from .errors import ERROR_MAP, ZarinpalException
@@ -18,14 +21,26 @@ from .types import (
 from .enums import Environment, PaymentStatus
 
 
+def _validate_proxy(proxy: Optional[str]) -> Optional[str]:
+    if proxy is None:
+        return None
+    parts = urlsplit(proxy) if isinstance(proxy, str) else None
+    if (parts is None or parts.scheme not in ('http', 'https', 'socks5', 'socks5h')
+            or not parts.hostname):
+        raise ValueError('proxy must be an http(s) or socks5 proxy URL')
+    return proxy
+
+
 class BaseClient:
     def __init__(self, merchant_id: str, environment: Environment = Environment.PRODUCTION,
-                 config: Optional[ZarinpalConfig] = None):
+                 config: Optional[ZarinpalConfig] = None, *, proxy: Optional[str] = None):
         self.merchant_id = required_string(merchant_id, name='merchant_id')
         if not isinstance(environment, Environment):
             raise ValueError('environment must be an Environment enum')
         self.environment = environment
         self.config = config if config is not None else ZarinpalConfig()
+        self.config.__post_init__()  # catch post-construction mutation
+        self.proxy = _validate_proxy(proxy)
         self._base_url = environment.value
         self._recent_payments = {}  # best-effort convenience, NOT durable transaction storage
         if self.config.startpay_endpoint:
@@ -51,6 +66,9 @@ class BaseClient:
                 raise GatewayProtocolError('Invalid Zarinpal response code')
             return code, data
         errors = response.get('errors')
+        if isinstance(errors, list) and errors:
+            raise GatewayProtocolError(
+                f"Zarinpal returned validation errors: {str(errors)[:250]}")
         if isinstance(errors, dict) and errors:
             code = code_int(errors.get('code'))
             if code is None:
@@ -70,10 +88,15 @@ class BaseClient:
 
     @staticmethod
     def _handle_error(code: int, data: dict | None = None):
+        message = data.get('message') if isinstance(data, dict) else None
         exception = ERROR_MAP.get(code)
         if exception:
-            raise exception()
-        message = data.get('message') if isinstance(data, dict) else None
+            exc = exception()
+            # Keep the class message/code contract; attach what the gateway
+            # actually said so validation failures stay debuggable.
+            exc.gateway_message = message if isinstance(message, str) else None
+            exc.details = data if isinstance(data, dict) else None
+            raise exc
         raise ZarinpalException(code, message or 'Zarinpal returned an unknown error', '')
 
     def _check(self, response: dict, *, allow_codes: tuple[int, ...] = (100,)) -> tuple[int, dict]:
@@ -83,12 +106,14 @@ class BaseClient:
         return code, data
 
     @staticmethod
-    def _add_fee(amount: int) -> int:
+    def _add_fee(amount: int, currency: str = 'IRT') -> int:
         """Legacy v0.2.11 helper; returns gross amount in caller units."""
-        return money(amount) + legacy_buyer_fee(amount, gateway='zarinpal')
+        return money(amount) + legacy_buyer_fee(amount, gateway='zarinpal', currency=currency)
 
     def _fee_amount(self, buyer_fee: int | Literal['auto'] | None) -> int:
         """Validate a resolved fee. Auto quotes are fetched before building payload."""
+        if self.config.fee_type not in ('BUYER', 'MERCHANT'):
+            raise ValueError('fee_type must be MERCHANT or BUYER')
         if self.config.fee_type == 'BUYER':
             if buyer_fee is None:
                 raise ValueError('Internal error: buyer_fee must be resolved before building the payment')
@@ -125,7 +150,8 @@ class BaseClient:
 
     def _request_payload(self, amount: int, callback_url: str, description: str,
                          metadata: Optional[PaymentMetadata], cart_data: Optional[PaymentCartData],
-                         wages: Optional[List[Wage]], buyer_fee: int | None, referrer_id: Optional[str]) -> tuple[dict, int]:
+                         wages: Optional[List[Wage]], buyer_fee: int | None, referrer_id: Optional[str],
+                         expire_in: Optional[int] = None) -> tuple[dict, int]:
         money(amount)
         url(callback_url)
         required_string(description, name='description')
@@ -136,24 +162,41 @@ class BaseClient:
                    'currency': 'IRR', 'callback_url': callback_url, 'description': description}
         if referrer_id is not None:
             payload['referrer_id'] = required_string(referrer_id, name='referrer_id')
+        if expire_in is not None:
+            payload['expire_in'] = money(expire_in, name='expire_in')
         if metadata:
+            if metadata.mobile is not None:
+                mobile(metadata.mobile)
+            if metadata.email is not None:
+                email(metadata.email)
+            if metadata.card_pan is not None:
+                required_string(metadata.card_pan, name='card_pan')
+            if metadata.order_id is not None:
+                required_string(metadata.order_id, name='order_id')
             payload['metadata'] = {k: v for k, v in metadata.to_dict().items() if v is not None}
         if cart_data:
             cart = cart_data.to_dict()
             factor = 10 if self.config.currency == 'IRT' else 1
             for item in cart.get('items', []):
+                required_string(item.get('item_name'), name='item_name')
                 for key in ('item_amount', 'item_amount_sum'):
                     if item.get(key) is not None:
                         money(item[key], name=key, zero=True)
                         item[key] *= factor
             for section in ('added_costs', 'deductions'):
                 if cart.get(section):
+                    cleaned = {}
                     for k, val in cart[section].items():
                         if val is not None:
                             money(val, name=k, zero=True)
-                            cart[section][k] = val * factor
-            payload['cart_data'] = cart
+                            cleaned[k] = val * factor
+                    cart[section] = cleaned or None
+            # Never send explicit nulls to the gateway.
+            payload['cart_data'] = {k: v for k, v in cart.items() if v is not None}
         if wages:
+            for wage in wages:
+                iban(wage.iban, name='wage.iban')
+                required_string(wage.description, name='wage.description')
             total_wages = sum(money(w.amount, name='wage.amount') for w in wages)
             if total_wages > total:
                 raise ValueError('Sum of wages exceeds total payable amount')
@@ -167,7 +210,8 @@ class BaseClient:
             raise GatewayProtocolError('Zarinpal response has invalid authority')
         return PaymentRequest(authority=authority, code=code,
                               payment_url=self._get_custom_endpoint(authority),
-                              fee_type=data.get('fee_type'), fee=data.get('fee'),
+                              fee_type=optional_string(data.get('fee_type'), name='fee_type'),
+                              fee=optional_int(data.get('fee'), name='fee'),
                               amount=amount, payable_amount=total,
                               amount_rials=rial(total, self.config.currency),
                               buyer_fee=total - amount)
@@ -203,16 +247,38 @@ class BaseClient:
 
     def _verify_result(self, response: dict, allow_already_verified: bool) -> PaymentVerification:
         code, data = self._check(response, allow_codes=(100, 101) if allow_already_verified else (100,))
+        ref_id = optional_int(data.get('ref_id'), name='ref_id')
+        if code == 100 and ref_id is None:
+            raise GatewayProtocolError('Zarinpal verification missing ref_id')
         wages = data.get('wages')
-        return PaymentVerification(code=code, ref_id=data.get('ref_id'),
-                                   card_pan=data.get('card_pan'), card_hash=data.get('card_hash'),
-                                   fee_type=data.get('fee_type'), fee=data.get('fee'),
-                                   wages=[Wage.from_dict(w) for w in wages] if isinstance(wages, list) else None)
+        parsed_wages = None
+        if wages is not None:
+            if not isinstance(wages, list):
+                raise GatewayProtocolError('Zarinpal verification has invalid wages')
+            parsed_wages = []
+            for entry in wages:
+                if not isinstance(entry, dict):
+                    raise GatewayProtocolError('Zarinpal verification has invalid wages')
+                parsed_wages.append(Wage(
+                    iban=optional_string(entry.get('iban'), name='wage.iban') or '',
+                    amount=optional_int(entry.get('amount'), name='wage.amount') or 0,
+                    description=optional_string(entry.get('description'),
+                                                name='wage.description') or ''))
+            parsed_wages = parsed_wages or None
+        return PaymentVerification(code=code, ref_id=ref_id,
+                                   card_pan=optional_string(data.get('card_pan'), name='card_pan'),
+                                   card_hash=optional_string(data.get('card_hash'), name='card_hash'),
+                                   fee_type=optional_string(data.get('fee_type'), name='fee_type'),
+                                   fee=optional_int(data.get('fee'), name='fee'),
+                                   wages=parsed_wages)
 
     def _unverified_result(self, response: dict) -> UnverifiedTransactions:
         code, data = self._check(response)
+        raw_authorities = data.get('authorities', [])
+        if not isinstance(raw_authorities, list):
+            raise GatewayProtocolError('Invalid unverified transactions response')
         authorities = []
-        for item in data.get('authorities', []):
+        for item in raw_authorities:
             if not isinstance(item, dict):
                 raise GatewayProtocolError('Invalid unverified transaction')
             date = item.get('date')
@@ -221,23 +287,37 @@ class BaseClient:
                     date = datetime.fromisoformat(date.replace('Z', '+00:00'))
                 except ValueError as exc:
                     raise GatewayProtocolError('Invalid transaction date') from exc
-            authorities.append(UnverifiedTransaction(authority=item.get('authority'),
-                                                     amount=item.get('amount'),
-                                                     callback_url=item.get('callback_url'),
-                                                     referer=item.get('referer'), date=date))
+            elif date is not None:
+                raise GatewayProtocolError('Invalid transaction date')
+            authority = item.get('authority')
+            if not isinstance(authority, str) or not authority.strip():
+                raise GatewayProtocolError('Invalid unverified transaction authority')
+            authorities.append(UnverifiedTransaction(
+                authority=authority,
+                amount=optional_int(item.get('amount'), name='amount') or 0,
+                callback_url=optional_string(item.get('callback_url'),
+                                             name='callback_url') or '',
+                referer=optional_string(item.get('referer'), name='referer'), date=date))
         return UnverifiedTransactions(code=code, authorities=authorities)
 
     def _inquiry_result(self, response: dict) -> PaymentStatus:
         _, data = self._check(response)
+        status = data.get('status')
         try:
-            return PaymentStatus(data['status'])
-        except (KeyError, ValueError) as exc:
+            return PaymentStatus(status.strip().upper() if isinstance(status, str) else status)
+        except ValueError as exc:
             raise GatewayProtocolError('Unknown Zarinpal transaction status') from exc
 
     def _fee_result(self, response: dict) -> FeeCalculation:
         _, data = self._check(response)
-        return FeeCalculation(amount=data.get('amount'), fee=data.get('fee'),
-                              fee_type=data.get('fee_type'), suggested_amount=data.get('suggested_amount'))
+        amount = optional_int(data.get('amount'), name='amount')
+        fee = optional_int(data.get('fee'), name='fee')
+        fee_type = optional_string(data.get('fee_type'), name='fee_type')
+        suggested = optional_int(data.get('suggested_amount'), name='suggested_amount')
+        if amount is None and fee is None and fee_type is None and suggested is None:
+            raise GatewayProtocolError('Zarinpal fee quote is incomplete')
+        return FeeCalculation(amount=amount, fee=fee,
+                              fee_type=fee_type, suggested_amount=suggested)
 
     def _payload(self, authority: str) -> dict:
         return {'merchant_id': self.merchant_id, 'authority': required_string(authority, name='authority')}
@@ -247,11 +327,18 @@ class ZarinpalClient(BaseClient):
     __type__ = 'SYNC'
 
     def __init__(self, merchant_id: str, environment: Environment = Environment.PRODUCTION,
-                 config: Optional[ZarinpalConfig] = None):
-        import requests
-        super().__init__(merchant_id, environment, config)
-        self._session = requests.Session()
-        self._session.headers.update({'Content-Type': 'application/json', 'Accept': 'application/json'})
+                 config: Optional[ZarinpalConfig] = None, *,
+                 session=None, proxy: Optional[str] = None):
+        super().__init__(merchant_id, environment, config, proxy=proxy)
+        self._owns_session = session is None
+        if session is None:
+            import requests
+            session = requests.Session()
+            session.headers.update({'Content-Type': 'application/json',
+                                    'Accept': 'application/json'})
+            if self.config.trust_env is not None:
+                session.trust_env = self.config.trust_env
+        self._session = session
 
     def __enter__(self):
         return self
@@ -260,26 +347,46 @@ class ZarinpalClient(BaseClient):
         self.close()
 
     def close(self):
-        self._session.close()
+        # An injected session stays the caller's responsibility.
+        if self._owns_session:
+            self._session.close()
 
-    def _post(self, path: str, payload: dict) -> dict:
-        return sync_post(self._session, self._get_endpoint(path), payload, self.config.timeout)
+    def _post(self, path: str, payload: dict, *, strict_http: bool = False) -> dict:
+        return sync_post(self._session, self._get_endpoint(path), payload,
+                         self.config.timeout, strict_http=strict_http, proxy=self.proxy)
+
+    def _post_read(self, path: str, payload: dict) -> dict:
+        # Read-only endpoint: opt-in retries (config.read_retries, default 0).
+        attempt = 0
+        while True:
+            try:
+                return self._post(path, payload)
+            except Exception as exc:
+                if attempt >= self.config.read_retries or not is_retryable_read_error(exc):
+                    raise
+                attempt += 1
+                time.sleep(min(0.5 * 2 ** (attempt - 1), 5.0))
 
     def request(self, amount: int, callback_url: str, description: str,
                 metadata: Optional[PaymentMetadata] = None, cart_data: Optional[PaymentCartData] = None,
                 wages: Optional[List[Wage]] = None, *, buyer_fee: int | Literal['auto'] | None = None,
-                referrer_id: Optional[str] = None) -> PaymentRequest:
+                referrer_id: Optional[str] = None,
+                expire_in: Optional[int] = None) -> PaymentRequest:
         money(amount)
         url(callback_url)
         required_string(description, name='description')
         if self.config.fee_type == 'BUYER' and buyer_fee is None:
-            buyer_fee = legacy_buyer_fee(amount, gateway='zarinpal')
+            buyer_fee = legacy_buyer_fee(amount, gateway='zarinpal', currency=self.config.currency)
         if buyer_fee == 'auto':
             if self.config.fee_type != 'BUYER':
                 raise ValueError('buyer_fee requires config.fee_type=BUYER')
             buyer_fee = self.calculate_buyer_fee(amount)
-        payload, total = self._request_payload(amount, callback_url, description, metadata, cart_data, wages, buyer_fee, referrer_id)
-        return self._remember_payment(self._request_result(self._post('pg/v4/payment/request.json', payload), amount, total))
+        payload, total = self._request_payload(
+            amount, callback_url, description, metadata, cart_data, wages,
+            buyer_fee, referrer_id, expire_in)
+        return self._remember_payment(
+            self._request_result(self._post('pg/v4/payment/request.json', payload),
+                                 amount, total))
 
     def verify(self, authority: str, amount: int, *, allow_already_verified: bool = False,
                amount_is_rials: bool = False) -> PaymentVerification:
@@ -289,15 +396,19 @@ class ZarinpalClient(BaseClient):
                                    allow_already_verified)
 
     def unverified(self) -> UnverifiedTransactions:
-        return self._unverified_result(self._post('pg/v4/payment/unVerified.json', {'merchant_id': self.merchant_id}))
+        return self._unverified_result(
+            self._post_read('pg/v4/payment/unVerified.json',
+                            {'merchant_id': self.merchant_id}))
 
     def reverse(self, authority: str) -> bool:
-        # Legacy contract: gateway business rejection -> False; transport errors still raise.
-        code, _ = self._get_response(self._post('pg/v4/payment/reverse.json', self._payload(authority)))
+        # Legacy contract: gateway business rejection -> False; transport and
+        # HTTP errors still raise so an unknown outcome is never read as False.
+        code, _ = self._get_response(self._post('pg/v4/payment/reverse.json',
+                                                self._payload(authority), strict_http=True))
         return code == 100
 
     def inquiry(self, authority: str) -> PaymentStatus:
-        return self._inquiry_result(self._post('pg/v4/payment/inquiry.json', self._payload(authority)))
+        return self._inquiry_result(self._post_read('pg/v4/payment/inquiry.json', self._payload(authority)))
 
     def calculate_fee(self, amount: int, *, amount_currency: str | None = None) -> FeeCalculation:
         """Fee quote. Legacy direct callers supply rials by default.
@@ -307,7 +418,7 @@ class ZarinpalClient(BaseClient):
         payload = {'merchant_id': self.merchant_id, 'amount': rial(amount, amount_currency or 'IRR')}
         if amount_currency is not None:
             payload['currency'] = 'IRR'
-        return self._fee_result(self._post('pg/v4/payment/feeCalculation.json', payload))
+        return self._fee_result(self._post_read('pg/v4/payment/feeCalculation.json', payload))
 
     def calculate_buyer_fee(self, amount: int) -> int:
         """Fetch authoritative fee quote and return the needed extra amount."""
@@ -319,19 +430,38 @@ class AsyncZarinpalClient(BaseClient):
     __type__ = 'ASYNC'
 
     def __init__(self, merchant_id: str, environment: Environment = Environment.PRODUCTION,
-                 config: Optional[ZarinpalConfig] = None):
-        try:
-            import aiohttp  # noqa: F401
-        except ImportError as exc:
-            raise ImportError('Install irgateway[async] for asynchronous clients') from exc
-        super().__init__(merchant_id, environment, config)
-        self._session = None
+                 config: Optional[ZarinpalConfig] = None, *,
+                 session=None, proxy: Optional[str] = None):
+        if session is None:
+            try:
+                import aiohttp  # noqa: F401
+            except ImportError as exc:
+                raise ImportError('Install irgateway[async] for asynchronous clients') from exc
+        super().__init__(merchant_id, environment, config, proxy=proxy)
+        self._owns_session = session is None
+        self._session = session
+        self._session_loop = None
+        self._orphaned_sessions = []
 
     async def _ensure_session(self):
         import aiohttp
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.config.timeout),
-                                                  headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
+        loop = asyncio.get_running_loop()
+        if self._session is not None and not self._session.closed:
+            if self._session_loop is None or self._session_loop is loop:
+                self._session_loop = loop
+                return
+            # Session belongs to a previous (usually closed) event loop and
+            # cannot be reused or closed from here; park it to avoid an
+            # unclosed-session warning and start fresh on this loop.
+            self._orphaned_sessions.append(self._session)
+            self._session = None
+            self._owns_session = True
+        self._session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=self.config.timeout),
+            headers={'Content-Type': 'application/json', 'Accept': 'application/json'},
+            trust_env=bool(self.config.trust_env))
+        self._session_loop = loop
+        self._owns_session = True
 
     async def __aenter__(self):
         await self._ensure_session()
@@ -341,28 +471,47 @@ class AsyncZarinpalClient(BaseClient):
         await self.close()
 
     async def close(self):
-        if self._session is not None and not self._session.closed:
+        # An injected session stays the caller's responsibility.
+        if self._owns_session and self._session is not None and not self._session.closed:
             await self._session.close()
+        self._session_loop = None
 
-    async def _post(self, path: str, payload: dict) -> dict:
+    async def _post(self, path: str, payload: dict, *, strict_http: bool = False) -> dict:
         await self._ensure_session()
-        return await async_post(self._session, self._get_endpoint(path), payload)
+        return await async_post(self._session, self._get_endpoint(path), payload,
+                                strict_http=strict_http, proxy=self.proxy)
+
+    async def _post_read(self, path: str, payload: dict) -> dict:
+        attempt = 0
+        while True:
+            try:
+                return await self._post(path, payload)
+            except Exception as exc:
+                if attempt >= self.config.read_retries or not is_retryable_read_error(exc):
+                    raise
+                attempt += 1
+                await asyncio.sleep(min(0.5 * 2 ** (attempt - 1), 5.0))
 
     async def request(self, amount: int, callback_url: str, description: str,
                       metadata: Optional[PaymentMetadata] = None, cart_data: Optional[PaymentCartData] = None,
                       wages: Optional[List[Wage]] = None, *, buyer_fee: int | Literal['auto'] | None = None,
-                      referrer_id: Optional[str] = None) -> PaymentRequest:
+                      referrer_id: Optional[str] = None,
+                      expire_in: Optional[int] = None) -> PaymentRequest:
         money(amount)
         url(callback_url)
         required_string(description, name='description')
         if self.config.fee_type == 'BUYER' and buyer_fee is None:
-            buyer_fee = legacy_buyer_fee(amount, gateway='zarinpal')
+            buyer_fee = legacy_buyer_fee(amount, gateway='zarinpal', currency=self.config.currency)
         if buyer_fee == 'auto':
             if self.config.fee_type != 'BUYER':
                 raise ValueError('buyer_fee requires config.fee_type=BUYER')
             buyer_fee = await self.calculate_buyer_fee(amount)
-        payload, total = self._request_payload(amount, callback_url, description, metadata, cart_data, wages, buyer_fee, referrer_id)
-        return self._remember_payment(self._request_result(await self._post('pg/v4/payment/request.json', payload), amount, total))
+        payload, total = self._request_payload(
+            amount, callback_url, description, metadata, cart_data, wages,
+            buyer_fee, referrer_id, expire_in)
+        return self._remember_payment(
+            self._request_result(await self._post('pg/v4/payment/request.json', payload),
+                                 amount, total))
 
     async def verify(self, authority: str, amount: int, *, allow_already_verified: bool = False,
                      amount_is_rials: bool = False) -> PaymentVerification:
@@ -372,21 +521,24 @@ class AsyncZarinpalClient(BaseClient):
                                    allow_already_verified)
 
     async def unverified(self) -> UnverifiedTransactions:
-        return self._unverified_result(await self._post('pg/v4/payment/unVerified.json', {'merchant_id': self.merchant_id}))
+        return self._unverified_result(
+            await self._post_read('pg/v4/payment/unVerified.json',
+                                  {'merchant_id': self.merchant_id}))
 
     async def reverse(self, authority: str) -> bool:
-        code, _ = self._get_response(await self._post('pg/v4/payment/reverse.json', self._payload(authority)))
+        code, _ = self._get_response(await self._post('pg/v4/payment/reverse.json',
+                                                      self._payload(authority), strict_http=True))
         return code == 100
 
     async def inquiry(self, authority: str) -> PaymentStatus:
-        return self._inquiry_result(await self._post('pg/v4/payment/inquiry.json', self._payload(authority)))
+        return self._inquiry_result(await self._post_read('pg/v4/payment/inquiry.json', self._payload(authority)))
 
     async def calculate_fee(self, amount: int, *, amount_currency: str | None = None) -> FeeCalculation:
         """Legacy direct callers supply rials by default; use amount_currency='IRT' for tomans."""
         payload = {'merchant_id': self.merchant_id, 'amount': rial(amount, amount_currency or 'IRR')}
         if amount_currency is not None:
             payload['currency'] = 'IRR'
-        return self._fee_result(await self._post('pg/v4/payment/feeCalculation.json', payload))
+        return self._fee_result(await self._post_read('pg/v4/payment/feeCalculation.json', payload))
 
     async def calculate_buyer_fee(self, amount: int) -> int:
         """Fetch authoritative fee quote and return the needed extra amount."""

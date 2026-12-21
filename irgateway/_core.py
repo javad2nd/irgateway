@@ -1,14 +1,23 @@
 """Shared transport, money and validation utilities for payment gateways.
 
-All amounts are integral; HTTP failures never cause an implicit retry.
+All amounts are integral; HTTP failures never cause an implicit retry of a
+mutating operation. Read-only operations may retry only when the caller opted
+in through ``config.read_retries`` (default 0, the historical behaviour).
 """
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 from dataclasses import fields, is_dataclass
 from datetime import datetime
 from typing import Any, TypeVar, get_args, get_origin, get_type_hints, Union
 from urllib.parse import urlsplit
+
+__all__ = [
+    'GatewayTransportError', 'GatewayProtocolError', 'GatewayHTTPError',
+    'PaymentAmountMismatch',
+]
 
 
 class GatewayTransportError(Exception):
@@ -42,6 +51,15 @@ def money(value: int, *, name: str = 'amount', zero: bool = False) -> int:
     return value
 
 
+def timeout_value(value: int | float, *, name: str = 'timeout') -> int | float:
+    """Accept int or float timeouts (historically int-only); reject nonsense."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'{name} must be a positive number of seconds')
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f'{name} must be a positive number of seconds')
+    return value
+
+
 def rial(amount: int, currency: str = 'IRT') -> int:
     money(amount)
     if currency not in ('IRR', 'IRT'):
@@ -64,6 +82,48 @@ def required_string(value: str, *, name: str) -> str:
     return value
 
 
+_IBAN_RE = re.compile(r'IR\d{24}')
+_MOBILE_RE = re.compile(r'(?:\+98|0098|0)?9\d{9}')
+
+
+def iban(value: str, *, name: str = 'iban') -> str:
+    """Validate Iranian IBAN *format* (IR + 24 digits).
+
+    The mod-97 checksum is intentionally not enforced here: placeholder
+    IBANs are common in sandbox/testing and the gateway remains the
+    authority. Use :func:`is_valid_iban` when the checksum matters.
+    """
+    if not isinstance(value, str) or not _IBAN_RE.fullmatch(value.strip().upper()):
+        raise ValueError(f'{name} must be an Iranian IBAN (IR followed by 24 digits)')
+    return value
+
+
+def is_valid_iban(value: Any) -> bool:
+    """Full Iranian IBAN validation including the mod-97 checksum."""
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip().upper().replace(' ', '')
+    if not _IBAN_RE.fullmatch(candidate):
+        return False
+    rearranged = candidate[4:] + candidate[:4]
+    numeric = ''.join(str(int(char, 36)) for char in rearranged)
+    return int(numeric) % 97 == 1
+
+
+def mobile(value: str, *, name: str = 'mobile') -> str:
+    if not isinstance(value, str) or not _MOBILE_RE.fullmatch(value.strip()):
+        raise ValueError(f'{name} must be a valid Iranian mobile number')
+    return value
+
+
+def email(value: str, *, name: str = 'email') -> str:
+    if (not isinstance(value, str) or any(c.isspace() for c in value)
+            or value.count('@') != 1 or not value.split('@')[0]
+            or '.' not in value.split('@')[1]):
+        raise ValueError(f'{name} must be a valid email address')
+    return value
+
+
 def code_int(value: Any) -> int | None:
     if type(value) is int:
         return value
@@ -72,16 +132,44 @@ def code_int(value: Any) -> int | None:
     return None
 
 
+def optional_int(value: Any, *, name: str) -> int | None:
+    """Gateway integer field: absent is None, present-but-malformed fails."""
+    if value is None:
+        return None
+    parsed = code_int(value)
+    if parsed is None:
+        raise GatewayProtocolError(f'Gateway response has invalid {name}')
+    return parsed
+
+
+def optional_string(value: Any, *, name: str) -> str | None:
+    if value is None or isinstance(value, str):
+        return value
+    raise GatewayProtocolError(f'Gateway response has invalid {name}')
+
+
 def decode_json(data: Any) -> dict:
     if not isinstance(data, dict):
         raise GatewayProtocolError('Gateway response must be a JSON object')
     return data
 
 
-def sync_post(session: Any, endpoint: str, payload: dict, timeout: int) -> dict:
+def sync_post(session: Any, endpoint: str, payload: dict, timeout: int | float,
+              *, strict_http: bool = False, proxy: str | None = None) -> dict:
+    """POST JSON without following redirects.
+
+    A redirect on a payment POST would silently turn into a GET (or leak the
+    payload to another host); a 3xx is surfaced as an HTTP error instead.
+    With ``strict_http`` any non-2xx status raises, even when the body is a
+    recognizable gateway error payload (used by ``reverse()`` so an unknown
+    outcome is never masked as a definite business rejection).
+    """
     import requests
+    kwargs: dict[str, Any] = {'json': payload, 'timeout': timeout, 'allow_redirects': False}
+    if proxy is not None:
+        kwargs['proxies'] = {'http': proxy, 'https': proxy}
     try:
-        response = session.post(endpoint, json=payload, timeout=timeout)
+        response = session.post(endpoint, **kwargs)
     except requests.RequestException as exc:
         raise GatewayTransportError('Network error; payment outcome is unknown') from exc
     try:
@@ -91,23 +179,28 @@ def sync_post(session: Any, endpoint: str, payload: dict, timeout: int) -> dict:
             raise GatewayHTTPError(response.status_code) from exc
         raise GatewayProtocolError('Gateway returned invalid JSON') from exc
     if not 200 <= response.status_code < 300:
-        # Return valid gateway error payloads to the gateway-specific parser.
-        if not _has_gateway_error(result):
+        # Return valid gateway error payloads to the gateway-specific parser,
+        # unless the caller asked for strict HTTP semantics.
+        if strict_http or not _has_gateway_error(result):
             raise GatewayHTTPError(response.status_code)
     return result
 
 
-async def async_post(session: Any, endpoint: str, payload: dict) -> dict:
+async def async_post(session: Any, endpoint: str, payload: dict,
+                     *, strict_http: bool = False, proxy: str | None = None) -> dict:
     import aiohttp
+    kwargs: dict[str, Any] = {'json': payload, 'allow_redirects': False}
+    if proxy is not None:
+        kwargs['proxy'] = proxy
     try:
-        async with session.post(endpoint, json=payload) as response:
+        async with session.post(endpoint, **kwargs) as response:
             try:
                 result = decode_json(await response.json(content_type=None))
             except (ValueError, TypeError, UnicodeError) as exc:
                 if not 200 <= response.status < 300:
                     raise GatewayHTTPError(response.status) from exc
                 raise GatewayProtocolError('Gateway returned invalid JSON') from exc
-            if not 200 <= response.status < 300 and not _has_gateway_error(result):
+            if not 200 <= response.status < 300 and (strict_http or not _has_gateway_error(result)):
                 raise GatewayHTTPError(response.status)
             return result
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
@@ -122,31 +215,60 @@ def _has_gateway_error(result: dict) -> bool:
                 and code_int(result['data'].get('code')) not in (None, 100)))
 
 
+def is_retryable_read_error(exc: BaseException) -> bool:
+    """Only transport failures and HTTP 5xx are worth retrying for reads."""
+    if isinstance(exc, GatewayHTTPError):
+        return exc.status >= 500
+    return isinstance(exc, GatewayTransportError)
+
+
 T = TypeVar('T')
 
 
 def dataclass_from_dict(cls: type[T], data: dict) -> T:
-    """Recursively deserialize supported nested dataclass/Optional/List fields."""
+    """Recursively deserialize supported nested dataclass/Optional/List fields.
+
+    Unknown keys are ignored (forward compatibility). Integer fields accept
+    digit strings (gateways and stored JSON both produce them); booleans are
+    never silently coerced into integers.
+    """
     if not isinstance(data, dict):
         raise TypeError('data must be a mapping')
     hints = get_type_hints(cls)
     kwargs = {}
     for field in fields(cls):
         if field.name in data:
-            kwargs[field.name] = _coerce(hints.get(field.name), data[field.name])
+            kwargs[field.name] = _coerce(hints.get(field.name), data[field.name], field.name)
     return cls(**kwargs)
 
 
-def _coerce(hint: Any, value: Any) -> Any:
+def _coerce(hint: Any, value: Any, name: str = 'field') -> Any:
     if value is None or hint is None:
         return value
     origin = get_origin(hint)
     if origin in (Union, __import__('types').UnionType):
         choices = [t for t in get_args(hint) if t is not type(None)]
-        return _coerce(choices[0], value) if len(choices) == 1 else value
+        return _coerce(choices[0], value, name) if len(choices) == 1 else value
     if origin is list and isinstance(value, list):
-        (item_type,) = get_args(hint)
-        return [_coerce(item_type, item) for item in value]
+        args = get_args(hint)
+        if not args:
+            return value
+        return [_coerce(args[0], item, name) for item in value]
+    if hint is bool:
+        if not isinstance(value, bool):
+            raise TypeError(f'{name} must be a boolean')
+        return value
+    if hint is int:
+        parsed = code_int(value)
+        if parsed is None:
+            raise TypeError(f'{name} must be an integer')
+        return parsed
+    if hint is str:
+        if isinstance(value, str):
+            return value
+        if type(value) is int:
+            return str(value)
+        raise TypeError(f'{name} must be a string')
     if hint is datetime and isinstance(value, str):
         return datetime.fromisoformat(value.replace('Z', '+00:00'))
     if isinstance(hint, type) and is_dataclass(hint) and isinstance(value, dict):
@@ -154,16 +276,26 @@ def _coerce(hint: Any, value: Any) -> Any:
     return value
 
 
-def legacy_buyer_fee(amount: int, *, gateway: str) -> int:
+def legacy_buyer_fee(amount: int, *, gateway: str, currency: str = 'IRT') -> int:
     """Deterministic reproduction of the v0.2.11 default surcharge.
 
     Kept ONLY for backwards-compatible omission of ``buyer_fee``; unlike an
     authoritative gateway quote this is not a guarantee of the actual fee.
     These rational integer operations avoid floating point drift.
+
+    The v0.2.11 formula was defined on toman (IRT) amounts. For IRR callers
+    the same order must produce the same fee, so the thresholds are scaled
+    by ten instead of applying the toman formula to a rial number.
     """
     money(amount)
+    if currency not in ('IRT', 'IRR'):
+        raise ValueError('currency must be IRR or IRT')
     if gateway == 'zarinpal':
-        return ((min(amount, 3_200_000) + 100_000) * 28) // 5_000
+        if currency == 'IRT':
+            return ((min(amount, 3_200_000) + 100_000) * 28) // 5_000
+        return ((min(amount, 32_000_000) + 1_000_000) * 28) // 5_000
     if gateway == 'zibal':
-        return (max(200_000, min(amount, 2_000_000)) * 28) // 2_500
+        if currency == 'IRT':
+            return (max(200_000, min(amount, 2_000_000)) * 28) // 2_500
+        return (max(2_000_000, min(amount, 20_000_000)) * 28) // 2_500
     raise ValueError('Unsupported gateway for legacy fee calculation')

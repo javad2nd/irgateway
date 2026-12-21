@@ -1,5 +1,5 @@
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, List, Literal
 from irgateway._models import DictMixin
@@ -15,8 +15,10 @@ class PaymentRequest(DictMixin):
     Upon success (code=100), it provides the authority for redirecting users to the payment gateway.
 
     Attributes:
-        authority (str): Unique payment authority token. Append to StartPay URL for user redirection (e.g., https://www.zarinpal.com/pg/StartPay/{authority}).
-        code (int): Response status code. 100 indicates success; other values (e.g., -12 for invalid amount) indicate errors.
+        authority (str): Unique payment authority token. Append to StartPay URL
+            for user redirection (e.g., https://www.zarinpal.com/pg/StartPay/{authority}).
+        code (int): Response status code. 100 indicates success; other values
+            (e.g., -12 for invalid amount) indicate errors.
         payment_url (str): Pre-constructed full redirect URL to ZarinPal's StartPay gateway.
         fee_type (Optional[str]): Who should pay the transaction fee.
         fee (Optional[int]): Calculated fee amount in Iranian Rials (IRR/IRT), if applicable.
@@ -44,7 +46,7 @@ class PaymentRequest(DictMixin):
     amount: Optional[int] = None  # Original amount in configured currency
     payable_amount: Optional[int] = None  # Persist this and pass it to verify()
     amount_rials: Optional[int] = None
-    buyer_fee: Optional[int] = None  # Local additional charge in configured caller currency  # Exact payment gateway amount (IRR)
+    buyer_fee: Optional[int] = None  # Local additional charge in configured caller currency
 
     @property
     def is_success(self) -> bool:
@@ -57,10 +59,12 @@ class PaymentVerification(DictMixin):
     Response from ZarinPal's payment verification endpoint (pg/v4/payment/verify.json).
 
     This dataclass models the API response after verifying a completed payment.
-    Call this endpoint on callback or redirect from ZarinPal after user completes payment.
+    Call this endpoint on callback or redirect from ZarinPal after the user
+    completes payment.
 
     Attributes:
-        code (int): Verification status code. 100 means successful verification; others indicate errors (e.g., -11 for invalid authority).
+        code (int): Verification status code. 100 means successful verification;
+            others indicate errors (e.g., -11 for invalid authority).
         ref_id (int): Unique ZarinPal reference ID for the transaction (tracking number).
         card_pan (Optional[str]): Masked primary account number of the user's card (e.g., "6037-****-****-1234").
         card_hash (Optional[str]): Hashed card identifier for tokenization in future payments (no CVV required).
@@ -88,8 +92,8 @@ class PaymentVerification(DictMixin):
     """
     code: int
     ref_id: Optional[int] = None
-    card_pan: Optional[str] = None
-    card_hash: Optional[str] = None
+    card_pan: Optional[str] = field(default=None, repr=False)
+    card_hash: Optional[str] = field(default=None, repr=False)
     fee_type: Optional[str] = None
     fee: Optional[int] = None
     wages: Optional[List["Wage"]] = None
@@ -212,10 +216,10 @@ class PaymentMetadata(DictMixin):
     Reference: ZarinPal API Documentation - Metadata in Payment Request[](https://www.zarinpal.com/docs/paymentGateway/connectToGateway).
     """
     auto_verify: Optional[bool] = None
-    email: Optional[str] = None
-    mobile: Optional[str] = None
+    email: Optional[str] = field(default=None, repr=False)
+    mobile: Optional[str] = field(default=None, repr=False)
     order_id: Optional[str] = None
-    card_pan: Optional[str] = None
+    card_pan: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -394,10 +398,10 @@ class FeeCalculation(DictMixin):
 
     Reference: ZarinPal API Documentation - Fee Calculation (inferred from SDKs like Python/Node.js).
     """
-    amount: int
-    fee: int
-    fee_type: str
-    suggested_amount: int
+    amount: Optional[int] = None
+    fee: Optional[int] = None
+    fee_type: Optional[str] = None
+    suggested_amount: Optional[int] = None
 
 
 @dataclass
@@ -422,14 +426,25 @@ class ZarinpalConfig(DictMixin):
     """
 
     startpay_endpoint: Optional[str] = None
-    timeout: int = 30
+    timeout: int | float = 30
     fee_type: Literal['MERCHANT', 'BUYER'] = 'BUYER'
     currency: Literal['IRT', 'IRR'] = 'IRT'  # Unit for caller amounts, not API response
+    # None keeps each transport's historical default (requests honours proxy
+    # environment variables, aiohttp does not); set explicitly to unify.
+    trust_env: Optional[bool] = None
+    # Opt-in retries for read-only calls only (inquiry/unverified/fee quote).
+    # Mutating calls are never retried automatically. Default 0 = legacy.
+    read_retries: int = 0
 
     def __post_init__(self):
-        from irgateway._core import money
-        money(self.timeout, name='timeout')
+        from irgateway._core import money, timeout_value, url
+        timeout_value(self.timeout, name='timeout')
         if self.fee_type not in ('MERCHANT', 'BUYER'):
             raise ValueError('fee_type must be MERCHANT or BUYER')
         if self.currency not in ('IRT', 'IRR'):
             raise ValueError('currency must be IRT or IRR')
+        if self.trust_env is not None and not isinstance(self.trust_env, bool):
+            raise ValueError('trust_env must be True, False or None')
+        money(self.read_retries, name='read_retries', zero=True)
+        if self.startpay_endpoint is not None:
+            url(self.startpay_endpoint, name='startpay_endpoint')
