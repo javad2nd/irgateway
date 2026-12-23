@@ -106,6 +106,16 @@ class ZibalConfig(DictMixin):
     # Opt-in retries for read-only calls only (inquiry). Mutating calls are
     # never retried automatically. Default 0 = legacy behaviour.
     read_retries: int = 0
+    # Opt-in: reject http:// endpoints/callbacks. Default False preserves
+    # the historical behaviour (local/sandbox callbacks keep working).
+    require_https: bool = False
+    # Hard cap on gateway response size; protects memory from a broken or
+    # hostile endpoint/proxy.
+    max_response_bytes: int = 1_048_576
+    # Opt-in fail-closed verify: when True, verify() without
+    # expected_amount for a payment this client did not create raises
+    # before contacting the gateway. Default False preserves legacy calls.
+    require_expected_amount: bool = False
 
     def __post_init__(self):
         import re
@@ -120,7 +130,12 @@ class ZibalConfig(DictMixin):
         if self.trust_env is not None and not isinstance(self.trust_env, bool):
             raise ValueError('trust_env must be True, False or None')
         money(self.read_retries, name='read_retries', zero=True)
-        url(self.api_base_url, name='api_base_url')
+        if not isinstance(self.require_https, bool):
+            raise ValueError('require_https must be a boolean')
+        if not isinstance(self.require_expected_amount, bool):
+            raise ValueError('require_expected_amount must be a boolean')
+        money(self.max_response_bytes, name='max_response_bytes')
+        url(self.api_base_url, name='api_base_url', require_https=self.require_https)
         if self.startpay_endpoint:
             # A template without {track_id} would send every payer to the
             # same URL; unknown placeholders would leak through literally.
@@ -129,7 +144,7 @@ class ZibalConfig(DictMixin):
                 raise ValueError(
                     'startpay_endpoint must contain exactly one {track_id} placeholder')
             url(self.startpay_endpoint.replace('{track_id}', '1'),
-                name='startpay_endpoint')
+                name='startpay_endpoint', require_https=self.require_https)
 
 
 class ZibalPaymentStatus(Enum):

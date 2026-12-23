@@ -10,8 +10,11 @@ from ._core import dataclass_from_dict
 # shape so stored records and bot code keep seeing the original key sets.
 _LEGACY_HIDDEN = {
     'PaymentRequest': ('amount', 'payable_amount', 'amount_rials', 'buyer_fee'),
-    'ZarinpalConfig': ('currency', 'trust_env', 'read_retries'),
-    'ZibalConfig': ('currency', 'fee_policy', 'trust_env', 'read_retries'),
+    'ZarinpalConfig': ('currency', 'trust_env', 'read_retries',
+                       'require_https', 'max_response_bytes'),
+    'ZibalConfig': ('currency', 'fee_policy', 'trust_env', 'read_retries',
+                    'require_https', 'max_response_bytes',
+                    'require_expected_amount'),
 }
 
 

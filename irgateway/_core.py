@@ -6,7 +6,7 @@ in through ``config.read_retries`` (default 0, the historical behaviour).
 """
 from __future__ import annotations
 
-import asyncio
+import json
 import math
 import re
 from dataclasses import fields, is_dataclass
@@ -67,13 +67,28 @@ def rial(amount: int, currency: str = 'IRT') -> int:
     return amount * (10 if currency == 'IRT' else 1)
 
 
-def url(value: str, *, name: str = 'callback_url') -> str:
+def url(value: str, *, name: str = 'callback_url', require_https: bool = False) -> str:
     if not isinstance(value, str) or not value.strip() or any(c.isspace() for c in value):
         raise ValueError(f'{name} must be a valid http(s) URL')
     parts = urlsplit(value)
-    if parts.scheme not in ('https', 'http') or not parts.hostname or parts.username or parts.password:
-        raise ValueError(f'{name} must be a valid http(s) URL')
+    schemes = ('https',) if require_https else ('https', 'http')
+    if parts.scheme not in schemes or not parts.hostname or parts.username or parts.password:
+        raise ValueError(f'{name} must be a valid {"https" if require_https else "http(s)"} URL')
     return value
+
+
+DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
+
+
+def emit_event(hook: Any, event: dict) -> None:
+    """Observability hook: never let a caller's hook break a payment call,
+    and never include merchant credentials or payloads in the event."""
+    if hook is None:
+        return
+    try:
+        hook(event)
+    except Exception:
+        pass
 
 
 def required_string(value: str, *, name: str) -> str:
@@ -154,8 +169,61 @@ def decode_json(data: Any) -> dict:
     return data
 
 
+def _check_content_length(headers: Any, max_response_bytes: int) -> None:
+    try:
+        declared = int(headers.get('Content-Length')) if headers else None
+    except (TypeError, ValueError, AttributeError):
+        declared = None
+    if declared is not None and declared > max_response_bytes:
+        raise GatewayProtocolError('Gateway response exceeds the configured size limit')
+
+
+def _read_sync_json(response: Any, max_response_bytes: int) -> Any:
+    _check_content_length(getattr(response, 'headers', None), max_response_bytes)
+    iter_content = getattr(response, 'iter_content', None)
+    if iter_content is None:
+        # Injected/minimal session doubles may only implement .json().
+        return response.json()
+    body = bytearray()
+    for chunk in iter_content(16384):
+        if not chunk:
+            continue
+        if len(body) + len(chunk) > max_response_bytes:
+            raise GatewayProtocolError(
+                'Gateway response exceeds the configured size limit')
+        body.extend(chunk)
+    return json.loads(bytes(body))
+
+
+async def _read_async_json(response: Any, max_response_bytes: int) -> Any:
+    _check_content_length(getattr(response, 'headers', None), max_response_bytes)
+    content = getattr(response, 'content', None)
+    iter_chunked = getattr(content, 'iter_chunked', None)
+    if iter_chunked is None:
+        return await response.json(content_type=None)
+    body = bytearray()
+    async for chunk in iter_chunked(16384):
+        if not chunk:
+            continue
+        if len(body) + len(chunk) > max_response_bytes:
+            raise GatewayProtocolError(
+                'Gateway response exceeds the configured size limit')
+        body.extend(chunk)
+    return json.loads(bytes(body))
+
+
+def _close_quietly(response: Any) -> None:
+    close = getattr(response, 'close', None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 def sync_post(session: Any, endpoint: str, payload: dict, timeout: int | float,
-              *, strict_http: bool = False, proxy: str | None = None) -> dict:
+              *, strict_http: bool = False, proxy: str | None = None,
+              max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES) -> dict:
     """POST JSON without following redirects.
 
     A redirect on a payment POST would silently turn into a GET (or leak the
@@ -165,7 +233,8 @@ def sync_post(session: Any, endpoint: str, payload: dict, timeout: int | float,
     outcome is never masked as a definite business rejection).
     """
     import requests
-    kwargs: dict[str, Any] = {'json': payload, 'timeout': timeout, 'allow_redirects': False}
+    kwargs: dict[str, Any] = {'json': payload, 'timeout': timeout,
+                              'allow_redirects': False, 'stream': True}
     if proxy is not None:
         kwargs['proxies'] = {'http': proxy, 'https': proxy}
     try:
@@ -173,21 +242,31 @@ def sync_post(session: Any, endpoint: str, payload: dict, timeout: int | float,
     except requests.RequestException as exc:
         raise GatewayTransportError('Network error; payment outcome is unknown') from exc
     try:
-        result = decode_json(response.json())
+        result = decode_json(_read_sync_json(response, max_response_bytes))
+    except GatewayProtocolError:
+        _close_quietly(response)
+        raise
     except (ValueError, TypeError) as exc:
+        _close_quietly(response)
         if not 200 <= response.status_code < 300:
             raise GatewayHTTPError(response.status_code) from exc
         raise GatewayProtocolError('Gateway returned invalid JSON') from exc
-    if not 200 <= response.status_code < 300:
-        # Return valid gateway error payloads to the gateway-specific parser,
-        # unless the caller asked for strict HTTP semantics.
-        if strict_http or not _has_gateway_error(result):
-            raise GatewayHTTPError(response.status_code)
-    return result
+    try:
+        if not 200 <= response.status_code < 300:
+            # Return valid gateway error payloads to the gateway-specific
+            # parser, unless the caller asked for strict HTTP semantics.
+            if strict_http or not _has_gateway_error(result):
+                raise GatewayHTTPError(response.status_code)
+        return result
+    finally:
+        _close_quietly(response)  # return the streamed connection to the pool
 
 
 async def async_post(session: Any, endpoint: str, payload: dict,
-                     *, strict_http: bool = False, proxy: str | None = None) -> dict:
+                     *, strict_http: bool = False, proxy: str | None = None,
+                     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES) -> dict:
+    import asyncio
+
     import aiohttp
     kwargs: dict[str, Any] = {'json': payload, 'allow_redirects': False}
     if proxy is not None:
@@ -195,7 +274,9 @@ async def async_post(session: Any, endpoint: str, payload: dict,
     try:
         async with session.post(endpoint, **kwargs) as response:
             try:
-                result = decode_json(await response.json(content_type=None))
+                result = decode_json(await _read_async_json(response, max_response_bytes))
+            except GatewayProtocolError:
+                raise
             except (ValueError, TypeError, UnicodeError) as exc:
                 if not 200 <= response.status < 300:
                     raise GatewayHTTPError(response.status) from exc

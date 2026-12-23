@@ -1,6 +1,6 @@
 """Iranian payment gateway SDK: Zarinpal and Zibal, sync and async."""
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 
 from ._core import (
     GatewayTransportError, GatewayHTTPError, GatewayProtocolError, PaymentAmountMismatch,

@@ -1,15 +1,15 @@
 """Zarinpal v4 clients. Monetary inputs use config.currency (default IRT)."""
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
 import re
+import threading
 import time
 from typing import Optional, List, Literal
 from urllib.parse import urljoin, urlsplit
 
 from irgateway._core import (
-    GatewayProtocolError, code_int, decode_json, email, iban, is_retryable_read_error,
+    GatewayProtocolError, code_int, decode_json, email, iban, emit_event, is_retryable_read_error,
     mobile, money, optional_int, optional_string, required_string, rial,
     sync_post, async_post, url, legacy_buyer_fee, PaymentAmountMismatch,
 )
@@ -33,7 +33,8 @@ def _validate_proxy(proxy: Optional[str]) -> Optional[str]:
 
 class BaseClient:
     def __init__(self, merchant_id: str, environment: Environment = Environment.PRODUCTION,
-                 config: Optional[ZarinpalConfig] = None, *, proxy: Optional[str] = None):
+                 config: Optional[ZarinpalConfig] = None, *, proxy: Optional[str] = None,
+                 event_hook=None):
         self.merchant_id = required_string(merchant_id, name='merchant_id')
         if not isinstance(environment, Environment):
             raise ValueError('environment must be an Environment enum')
@@ -43,11 +44,28 @@ class BaseClient:
         self.proxy = _validate_proxy(proxy)
         self._base_url = environment.value
         self._recent_payments = {}  # best-effort convenience, NOT durable transaction storage
+        self._recent_lock = threading.Lock()
+        if event_hook is not None and not callable(event_hook):
+            raise ValueError('event_hook must be callable or None')
+        self.event_hook = event_hook
         if self.config.startpay_endpoint:
-            url(self.config.startpay_endpoint, name='startpay_endpoint')
+            url(self.config.startpay_endpoint, name='startpay_endpoint',
+                require_https=self.config.require_https)
 
     def _get_endpoint(self, path: str) -> str:
         return urljoin(self._base_url, path)
+
+    def _begin_post(self) -> float:
+        self.config.__post_init__()  # catch mutation after construction
+        return time.perf_counter()
+
+    def _end_post(self, path: str, started: float, error: BaseException | None) -> None:
+        emit_event(self.event_hook, {
+            'gateway': 'zarinpal', 'operation': path.rsplit('/', 1)[-1],
+            'ok': error is None,
+            'error_type': type(error).__name__ if error else None,
+            'duration_ms': round((time.perf_counter() - started) * 1000, 3),
+        })
 
     def _get_custom_endpoint(self, authority: str) -> str:
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', authority):
@@ -153,7 +171,7 @@ class BaseClient:
                          wages: Optional[List[Wage]], buyer_fee: int | None, referrer_id: Optional[str],
                          expire_in: Optional[int] = None) -> tuple[dict, int]:
         money(amount)
-        url(callback_url)
+        url(callback_url, require_https=self.config.require_https)
         required_string(description, name='description')
         total = amount + self._fee_amount(buyer_fee)
         gateway_amount = rial(total, self.config.currency)
@@ -217,23 +235,26 @@ class BaseClient:
                               buyer_fee=total - amount)
 
     def _remember_payment(self, result: PaymentRequest) -> PaymentRequest:
-        self._recent_payments[result.authority] = (
-            result.amount, result.payable_amount, result.amount_rials)
-        if len(self._recent_payments) > 256:
-            self._recent_payments.pop(next(iter(self._recent_payments)))
+        with self._recent_lock:
+            self._recent_payments[result.authority] = (
+                result.amount, result.payable_amount, result.amount_rials)
+            if len(self._recent_payments) > 256:
+                self._recent_payments.pop(next(iter(self._recent_payments)))
         return result
 
     def _verify_payload(self, authority: str, amount: int, *, amount_is_rials: bool = False) -> dict:
         authority = required_string(authority, name='authority')
         money(amount)
+        with self._recent_lock:
+            known = self._recent_payments.get(authority)
         if amount_is_rials:
-            if authority in self._recent_payments:
-                expected = self._recent_payments[authority][2]
+            if known is not None:
+                expected = known[2]
                 if expected != amount:
                     raise PaymentAmountMismatch(expected, amount)
             gateway_amount = amount
-        elif authority in self._recent_payments:
-            original, payable, actual_rials = self._recent_payments[authority]
+        elif known is not None:
+            original, payable, actual_rials = known
             if amount not in (original, payable, actual_rials):
                 raise PaymentAmountMismatch(actual_rials, rial(amount, self.config.currency))
             gateway_amount = actual_rials
@@ -278,6 +299,14 @@ class BaseClient:
         if not isinstance(raw_authorities, list):
             raise GatewayProtocolError('Invalid unverified transactions response')
         authorities = []
+
+        def _required_amount(entry):
+            amount = optional_int(entry.get('amount'), name='amount')
+            if amount is None:
+                raise GatewayProtocolError(
+                    'Invalid unverified transaction amount')
+            return amount
+
         for item in raw_authorities:
             if not isinstance(item, dict):
                 raise GatewayProtocolError('Invalid unverified transaction')
@@ -294,7 +323,7 @@ class BaseClient:
                 raise GatewayProtocolError('Invalid unverified transaction authority')
             authorities.append(UnverifiedTransaction(
                 authority=authority,
-                amount=optional_int(item.get('amount'), name='amount') or 0,
+                amount=_required_amount(item),
                 callback_url=optional_string(item.get('callback_url'),
                                              name='callback_url') or '',
                 referer=optional_string(item.get('referer'), name='referer'), date=date))
@@ -328,8 +357,9 @@ class ZarinpalClient(BaseClient):
 
     def __init__(self, merchant_id: str, environment: Environment = Environment.PRODUCTION,
                  config: Optional[ZarinpalConfig] = None, *,
-                 session=None, proxy: Optional[str] = None):
-        super().__init__(merchant_id, environment, config, proxy=proxy)
+                 session=None, proxy: Optional[str] = None, event_hook=None):
+        super().__init__(merchant_id, environment, config, proxy=proxy,
+                         event_hook=event_hook)
         self._owns_session = session is None
         if session is None:
             import requests
@@ -352,8 +382,17 @@ class ZarinpalClient(BaseClient):
             self._session.close()
 
     def _post(self, path: str, payload: dict, *, strict_http: bool = False) -> dict:
-        return sync_post(self._session, self._get_endpoint(path), payload,
-                         self.config.timeout, strict_http=strict_http, proxy=self.proxy)
+        started = self._begin_post()
+        try:
+            result = sync_post(self._session, self._get_endpoint(path), payload,
+                               self.config.timeout, strict_http=strict_http,
+                               proxy=self.proxy,
+                               max_response_bytes=self.config.max_response_bytes)
+        except BaseException as exc:
+            self._end_post(path, started, exc)
+            raise
+        self._end_post(path, started, None)
+        return result
 
     def _post_read(self, path: str, payload: dict) -> dict:
         # Read-only endpoint: opt-in retries (config.read_retries, default 0).
@@ -373,7 +412,7 @@ class ZarinpalClient(BaseClient):
                 referrer_id: Optional[str] = None,
                 expire_in: Optional[int] = None) -> PaymentRequest:
         money(amount)
-        url(callback_url)
+        url(callback_url, require_https=self.config.require_https)
         required_string(description, name='description')
         if self.config.fee_type == 'BUYER' and buyer_fee is None:
             buyer_fee = legacy_buyer_fee(amount, gateway='zarinpal', currency=self.config.currency)
@@ -431,19 +470,22 @@ class AsyncZarinpalClient(BaseClient):
 
     def __init__(self, merchant_id: str, environment: Environment = Environment.PRODUCTION,
                  config: Optional[ZarinpalConfig] = None, *,
-                 session=None, proxy: Optional[str] = None):
+                 session=None, proxy: Optional[str] = None, event_hook=None):
         if session is None:
             try:
                 import aiohttp  # noqa: F401
             except ImportError as exc:
                 raise ImportError('Install irgateway[async] for asynchronous clients') from exc
-        super().__init__(merchant_id, environment, config, proxy=proxy)
+        super().__init__(merchant_id, environment, config, proxy=proxy,
+                         event_hook=event_hook)
         self._owns_session = session is None
         self._session = session
         self._session_loop = None
         self._orphaned_sessions = []
 
     async def _ensure_session(self):
+        import asyncio
+
         import aiohttp
         loop = asyncio.get_running_loop()
         if self._session is not None and not self._session.closed:
@@ -454,6 +496,7 @@ class AsyncZarinpalClient(BaseClient):
             # cannot be reused or closed from here; park it to avoid an
             # unclosed-session warning and start fresh on this loop.
             self._orphaned_sessions.append(self._session)
+            del self._orphaned_sessions[:-8]  # bounded; oldest dropped
             self._session = None
             self._owns_session = True
         self._session = aiohttp.ClientSession(
@@ -477,9 +520,18 @@ class AsyncZarinpalClient(BaseClient):
         self._session_loop = None
 
     async def _post(self, path: str, payload: dict, *, strict_http: bool = False) -> dict:
-        await self._ensure_session()
-        return await async_post(self._session, self._get_endpoint(path), payload,
-                                strict_http=strict_http, proxy=self.proxy)
+        started = self._begin_post()
+        try:
+            await self._ensure_session()
+            result = await async_post(
+                self._session, self._get_endpoint(path), payload,
+                strict_http=strict_http, proxy=self.proxy,
+                max_response_bytes=self.config.max_response_bytes)
+        except BaseException as exc:
+            self._end_post(path, started, exc)
+            raise
+        self._end_post(path, started, None)
+        return result
 
     async def _post_read(self, path: str, payload: dict) -> dict:
         attempt = 0
@@ -490,6 +542,8 @@ class AsyncZarinpalClient(BaseClient):
                 if attempt >= self.config.read_retries or not is_retryable_read_error(exc):
                     raise
                 attempt += 1
+                import asyncio
+
                 await asyncio.sleep(min(0.5 * 2 ** (attempt - 1), 5.0))
 
     async def request(self, amount: int, callback_url: str, description: str,
@@ -498,7 +552,7 @@ class AsyncZarinpalClient(BaseClient):
                       referrer_id: Optional[str] = None,
                       expire_in: Optional[int] = None) -> PaymentRequest:
         money(amount)
-        url(callback_url)
+        url(callback_url, require_https=self.config.require_https)
         required_string(description, name='description')
         if self.config.fee_type == 'BUYER' and buyer_fee is None:
             buyer_fee = legacy_buyer_fee(amount, gateway='zarinpal', currency=self.config.currency)
