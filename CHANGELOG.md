@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.4 — 2026-12-23 (infrastructure hardening, drop-in)
+
+Same contract: upgrading from 0.2.11/0.3.2/0.3.3 changes only the pin.
+Defaults preserve legacy behaviour; new safeguards are opt-in except the
+response-size cap and malformed-response rejection below.
+
+- Gateway responses are streamed with a hard size cap
+  (`config.max_response_bytes`, default 1 MiB) in both transports; an
+  oversized or lying `Content-Length` body raises `GatewayProtocolError`
+  instead of being loaded into memory. Streamed sync connections are
+  closed back into the pool.
+- Opt-in `config.require_https=True` rejects http:// API/startpay/callback
+  URLs. Default False (legacy/sandbox callbacks keep working).
+- Opt-in Zibal `config.require_expected_amount=True` makes `verify()`
+  fail closed before any network call when the payment was not created by
+  the same client and no `expected_amount` is given. Default False.
+- Optional client `event_hook=` observability callback receiving
+  `{gateway, operation, ok, error_type, duration_ms}` — never merchant
+  credentials, payloads or payment identifiers. Hook errors are swallowed.
+- Config is re-validated on every operation, so post-construction mutation
+  (e.g. a negative timeout) is caught instead of silently used.
+- Recent-payment memory is lock-guarded for shared sync clients; orphaned
+  async sessions are bounded. `import irgateway` no longer loads asyncio,
+  requests or aiohttp.
+- Zarinpal `unverified()` entries without an amount are now a protocol
+  error instead of being masked as 0.
+
 ## 0.3.3 — 2026-12-21 (drop-in hardening release)
 
 Contract: upgrading from **0.2.11** (or 0.3.2) requires changing the pin and

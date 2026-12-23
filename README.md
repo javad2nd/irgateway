@@ -2,7 +2,7 @@
 
 Python SDK for **Zarinpal (v4)** and **Zibal**. Synchronous (`requests`) and asynchronous (`aiohttp`) clients are supported.
 
-> **Version 0.3.3 is a drop-in upgrade from 0.2.11/0.3.2: change the pin, keep your bot code.**
+> **Version 0.3.4 is a drop-in upgrade from 0.2.11/0.3.2/0.3.3: change the pin, keep your bot code.**
 > Version 0.3.2 restored legacy defaults and call shapes. Payment applications with outstanding old transactions still need the [migration guide](#migration-from-0211) because old paid amounts cannot safely be guessed.
 
 ## Installation
@@ -214,6 +214,12 @@ Existing calls need none of these; defaults preserve legacy behaviour.
 - Typed Zibal inquiry: `client.inquiry_typed(track_id)` returns `ZibalInquiry` with a `ZibalPaymentStatus` enum; `inquiry()` still returns the raw dict.
 - Networking: clients accept keyword-only `session=` (your session, your responsibility to close) and `proxy='http://host:port'` (or `socks5://...`). Config `trust_env` defaults to each transport's historical behaviour; set it explicitly to unify proxy-environment handling. Config `read_retries=N` retries read-only calls (inquiry/unverified/fee quote) on transport errors and HTTP 5xx; mutating calls are never retried automatically.
 - `from irgateway import is_valid_iban` performs full IBAN checksum validation.
+
+- Response size cap: `config.max_response_bytes` (default 1 MiB) bounds gateway response bodies in both transports.
+- HTTPS enforcement (opt-in): `config.require_https=True` rejects http:// API, startpay and callback URLs.
+- Zibal fail-closed verify (opt-in): `config.require_expected_amount=True` rejects `verify()` without `expected_amount` for payments not created by the same client, before any network call.
+- Observability: pass `event_hook=callable` to any client to receive `{gateway, operation, ok, error_type, duration_ms}` per gateway call. Events never contain merchant credentials, payloads or payment identifiers, and hook exceptions are swallowed.
+- Timeout semantics differ by transport: sync `requests` timeout applies per connect/read operation, async `aiohttp` timeout is a total deadline. A shared sync client is safe for the internal recent-payment memory, but do not share one client/session across threads for concurrent calls; use one client per thread or the async client.
 
 ## Transaction safety / error handling
 

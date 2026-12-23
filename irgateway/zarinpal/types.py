@@ -435,6 +435,12 @@ class ZarinpalConfig(DictMixin):
     # Opt-in retries for read-only calls only (inquiry/unverified/fee quote).
     # Mutating calls are never retried automatically. Default 0 = legacy.
     read_retries: int = 0
+    # Opt-in: reject http:// endpoints/callbacks. Default False preserves
+    # the historical behaviour (local/sandbox callbacks keep working).
+    require_https: bool = False
+    # Hard cap on gateway response size; protects memory from a broken or
+    # hostile endpoint/proxy. Generous by default (unverified lists fit).
+    max_response_bytes: int = 1_048_576
 
     def __post_init__(self):
         from irgateway._core import money, timeout_value, url
@@ -446,5 +452,9 @@ class ZarinpalConfig(DictMixin):
         if self.trust_env is not None and not isinstance(self.trust_env, bool):
             raise ValueError('trust_env must be True, False or None')
         money(self.read_retries, name='read_retries', zero=True)
+        if not isinstance(self.require_https, bool):
+            raise ValueError('require_https must be a boolean')
+        money(self.max_response_bytes, name='max_response_bytes')
         if self.startpay_endpoint is not None:
-            url(self.startpay_endpoint, name='startpay_endpoint')
+            url(self.startpay_endpoint, name='startpay_endpoint',
+                require_https=self.require_https)

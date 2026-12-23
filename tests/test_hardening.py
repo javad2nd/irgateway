@@ -265,7 +265,7 @@ def test_gateway_message_preserved_on_mapped_exception():
 
 def test_top_level_exports_and_sensitive_repr():
     import irgateway
-    assert irgateway.__version__ == '0.3.3'
+    assert irgateway.__version__ == '0.3.4'
     assert irgateway.ZibalClient is ZibalClient
     metadata = PaymentMetadata(mobile='09120000000', email='a@example.com')
     assert '09120000000' not in repr(metadata)
